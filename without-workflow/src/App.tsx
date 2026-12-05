@@ -4,6 +4,9 @@ import { calculateBillSplit } from './core/splitCalculator.ts';
 import { createEmptyBill, createSampleBill } from './data/sampleBill.ts';
 import { useBillStorage } from './hooks/useBillStorage.ts';
 import { BillHeaderForm } from './components/bill/BillHeaderForm.tsx';
+import { ModeSwitcher } from './components/bill/ModeSwitcher.tsx';
+import { EqualSplitPanel } from './components/items/EqualSplitPanel.tsx';
+import { ItemsPanel } from './components/items/ItemsPanel.tsx';
 import { ParticipantsPanel } from './components/participants/ParticipantsPanel.tsx';
 import { Button } from './components/ui/Button.tsx';
 import { Card } from './components/ui/Card.tsx';
@@ -78,6 +81,26 @@ export function App() {
               readOnly={false}
               onUpdate={updateActiveBill}
             />
+            <ModeSwitcher
+              mode={activeBill.mode}
+              onChange={(mode) =>
+                updateActiveBill((prev) => ({ ...prev, mode }))
+              }
+            />
+            {activeBill.mode === 'itemized' ? (
+              <ItemsPanel
+                bill={activeBill}
+                calculation={calculation}
+                readOnly={false}
+                onUpdate={updateActiveBill}
+              />
+            ) : (
+              <EqualSplitPanel
+                bill={activeBill}
+                readOnly={false}
+                onUpdate={updateActiveBill}
+              />
+            )}
           </div>
 
           <aside className="lg:sticky lg:top-20 lg:col-span-5">
@@ -92,7 +115,9 @@ export function App() {
               </div>
               <p className="mt-2 text-xs text-[var(--ink-secondary)]">
                 {activeBill.participants.length} peserta •{' '}
-                {activeBill.items.length} item tercatat
+                {activeBill.mode === 'itemized'
+                  ? `${activeBill.items.length} item`
+                  : 'Mode Bagi Rata'}
               </p>
             </Card>
           </aside>
