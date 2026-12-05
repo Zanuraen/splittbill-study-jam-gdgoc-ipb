@@ -168,6 +168,22 @@ test('Discount exceeding grossTotal is capped at grossTotal and emits warning', 
   assert.equal(sum, 0);
 });
 
+test('Equal mode with no active participants emits NO_EQUAL_PARTICIPANTS warning', () => {
+  const bill = makeBaseBill({
+    mode: 'equal',
+    equalTotalAmount: 100_000,
+    equalParticipantIds: [],
+  });
+
+  const calc = calculateBillSplit(bill);
+  assert.ok(calc.warnings.some((w) => w.code === 'NO_EQUAL_PARTICIPANTS'));
+  assert.equal(calc.grandTotal, 0);
+  assert.deepEqual(
+    calc.breakdowns.map((b) => b.finalShare),
+    [0, 0, 0],
+  );
+});
+
 test('allocateIntegerLargestRemainder preserves exact sum across awkward primes', () => {
   const alloc = allocateIntegerLargestRemainder([10, 20, 30, 40, 50, 60, 70], 100_003);
   assert.equal(

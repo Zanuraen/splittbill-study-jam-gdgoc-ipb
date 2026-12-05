@@ -1,21 +1,29 @@
-import { useMemo } from 'react';
-import { formatIDR } from './core/currency.ts';
+import { useMemo, useState } from 'react';
 import { calculateBillSplit } from './core/splitCalculator.ts';
-import { createEmptyBill, createSampleBill } from './data/sampleBill.ts';
+import {
+  createEmptyBill,
+  createSampleBill,
+  generateId,
+} from './data/sampleBill.ts';
 import { useBillStorage } from './hooks/useBillStorage.ts';
+import { useShareSnapshot } from './hooks/useShareSnapshot.ts';
 import { BillHeaderForm } from './components/bill/BillHeaderForm.tsx';
+import { HistoryModal } from './components/bill/HistoryModal.tsx';
 import { ModeSwitcher } from './components/bill/ModeSwitcher.tsx';
+import { ReadOnlyBanner } from './components/bill/ReadOnlyBanner.tsx';
 import { FeesPanel } from './components/fees/FeesPanel.tsx';
 import { EqualSplitPanel } from './components/items/EqualSplitPanel.tsx';
 import { ItemsPanel } from './components/items/ItemsPanel.tsx';
 import { ParticipantsPanel } from './components/participants/ParticipantsPanel.tsx';
+import { SummaryPanel } from './components/summary/SummaryPanel.tsx';
 import { Button } from './components/ui/Button.tsx';
-import { Card } from './components/ui/Card.tsx';
 import {
+  HistoryIcon,
   PlusIcon,
   ReceiptIcon,
   SparkleReceiptIcon,
 } from './components/ui/Icons.tsx';
+import type { Bill } from './types/bill.ts';
 
 export function App() {
   const {
@@ -23,19 +31,53 @@ export function App() {
     activeBill,
     updateActiveBill,
     insertAndActivateBill,
+    selectBill,
+    deleteBill,
   } = useBillStorage();
 
+  const { sharedBill, isCorruptedShareUrl, clearSnapshotUrl } =
+    useShareSnapshot();
+  const [historyOpen, setHistoryOpen] = useState(false);
+
+  const isReadOnly = sharedBill !== null;
+  const displayedBill = sharedBill ?? activeBill;
+
   const calculation = useMemo(
-    () => calculateBillSplit(activeBill),
-    [activeBill],
+    () => calculateBillSplit(displayedBill),
+    [displayedBill],
   );
 
+  const cloneBillAsEditable = (source: Bill, suffix: string = ''): Bill => ({
+    ...source,
+    id: generateId('bill'),
+    title: suffix ? `${source.title}${suffix}` : source.title,
+    updatedAt: new Date().toISOString(),
+  });
+
   const handleLoadSample = () => {
+    if (isReadOnly || isCorruptedShareUrl) clearSnapshotUrl();
     insertAndActivateBill(createSampleBill());
   };
 
   const handleCreateNew = () => {
+    if (isReadOnly || isCorruptedShareUrl) clearSnapshotUrl();
     insertAndActivateBill(createEmptyBill());
+  };
+
+  const handleDuplicateSharedToMine = () => {
+    if (!sharedBill) return;
+    insertAndActivateBill(cloneBillAsEditable(sharedBill, ' (Salinan)'));
+    clearSnapshotUrl();
+  };
+
+  const handleTogglePaid = (participantId: string) => {
+    if (isReadOnly) return;
+    updateActiveBill((prev) => ({
+      ...prev,
+      participants: prev.participants.map((p) =>
+        p.id === participantId ? { ...p, isPaid: !p.isPaid } : p,
+      ),
+    }));
   };
 
   return (
@@ -51,85 +93,110 @@ export function App() {
                 Patungan
               </h1>
               <p className="text-xs text-[var(--ink-secondary)]">
-                Split Bill Cepat &amp; Adil • {bills.length} tersimpan
+                Split Bill Cepat &amp; Adil
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setHistoryOpen(true)}
+            >
+              <HistoryIcon className="h-4 w-4" />
+              <span>Riwayat ({bills.length})</span>
+            </Button>
             <Button variant="secondary" size="sm" onClick={handleLoadSample}>
               <SparkleReceiptIcon className="h-4 w-4 text-[var(--accent-primary)]" />
-              <span>Muat Contoh Struk</span>
+              <span className="hidden sm:inline">Muat Contoh Struk</span>
+              <span className="sm:hidden">Contoh</span>
             </Button>
             <Button variant="primary" size="sm" onClick={handleCreateNew}>
               <PlusIcon className="h-4 w-4" />
-              <span>Tagihan Baru</span>
+              <span>Baru</span>
             </Button>
           </div>
         </div>
       </header>
 
       <main className="mx-auto max-w-6xl px-4 py-6">
+        <ReadOnlyBanner
+          isReadOnly={isReadOnly}
+          isCorruptedUrl={isCorruptedShareUrl}
+          onDuplicateToMine={handleDuplicateSharedToMine}
+          onExitReadOnly={clearSnapshotUrl}
+        />
+
         <div className="grid gap-5 lg:grid-cols-12 lg:items-start">
           <div className="space-y-5 lg:col-span-7">
             <BillHeaderForm
-              bill={activeBill}
-              readOnly={false}
+              bill={displayedBill}
+              readOnly={isReadOnly}
               onUpdate={updateActiveBill}
             />
             <ParticipantsPanel
-              bill={activeBill}
-              readOnly={false}
+              bill={displayedBill}
+              readOnly={isReadOnly}
               onUpdate={updateActiveBill}
             />
             <ModeSwitcher
-              mode={activeBill.mode}
+              mode={displayedBill.mode}
+              disabled={isReadOnly}
               onChange={(mode) =>
                 updateActiveBill((prev) => ({ ...prev, mode }))
               }
             />
-            {activeBill.mode === 'itemized' ? (
+            {displayedBill.mode === 'itemized' ? (
               <ItemsPanel
-                bill={activeBill}
+                bill={displayedBill}
                 calculation={calculation}
-                readOnly={false}
+                readOnly={isReadOnly}
                 onUpdate={updateActiveBill}
               />
             ) : (
               <EqualSplitPanel
-                bill={activeBill}
-                readOnly={false}
+                bill={displayedBill}
+                readOnly={isReadOnly}
                 onUpdate={updateActiveBill}
               />
             )}
             <FeesPanel
-              bill={activeBill}
+              bill={displayedBill}
               calculation={calculation}
-              readOnly={false}
+              readOnly={isReadOnly}
               onUpdate={updateActiveBill}
             />
           </div>
 
           <aside className="lg:sticky lg:top-20 lg:col-span-5">
-            <Card>
-              <div className="flex items-baseline justify-between">
-                <span className="text-xs font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-                  Preview Ringkasan
-                </span>
-                <span className="tabular-nums text-2xl font-extrabold text-[var(--accent-primary)]">
-                  {formatIDR(calculation.grandTotal)}
-                </span>
-              </div>
-              <p className="mt-2 text-xs text-[var(--ink-secondary)]">
-                {activeBill.participants.length} peserta •{' '}
-                {activeBill.mode === 'itemized'
-                  ? `${activeBill.items.length} item`
-                  : 'Mode Bagi Rata'}
-              </p>
-            </Card>
+            <SummaryPanel
+              bill={displayedBill}
+              calculation={calculation}
+              readOnly={isReadOnly}
+              onTogglePaid={handleTogglePaid}
+            />
           </aside>
         </div>
       </main>
+
+      <HistoryModal
+        open={historyOpen}
+        bills={bills}
+        activeBillId={activeBill.id}
+        onClose={() => setHistoryOpen(false)}
+        onSelect={(id) => {
+          if (isReadOnly || isCorruptedShareUrl) clearSnapshotUrl();
+          selectBill(id);
+        }}
+        onDuplicate={(bill) => {
+          if (isReadOnly || isCorruptedShareUrl) clearSnapshotUrl();
+          insertAndActivateBill(cloneBillAsEditable(bill, ' (Salinan)'));
+        }}
+        onDelete={deleteBill}
+        onCreateNew={handleCreateNew}
+        onLoadSample={handleLoadSample}
+      />
     </div>
   );
 }

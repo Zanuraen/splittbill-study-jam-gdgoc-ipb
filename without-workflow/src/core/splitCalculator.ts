@@ -2,110 +2,61 @@ import type {
   Bill,
   BillCalculation,
   BillValidationWarning,
-  FeeConfig,
   ParticipantBreakdown,
   ParticipantItemDetail,
 } from '../types/bill.ts';
+import { sanitizeNonNegativeInt, sanitizeQuantity } from './currency.ts';
 import {
-  sanitizeNonNegativeInt,
-  sanitizePercent,
-  sanitizeQuantity,
-} from './currency.ts';
+  allocateIntegerLargestRemainder,
+  computeFeeAmount,
+} from './largestRemainder.ts';
 
-/**
- * Computes an integer fee amount from either a percentage of base or a fixed IDR amount.
- */
-export function computeFeeAmount(
-  base: number,
-  config: FeeConfig,
-  maxPercent: number = 1000,
-): number {
-  const safeBase = sanitizeNonNegativeInt(base);
-  if (config.type === 'percent') {
-    const pct = sanitizePercent(config.value, maxPercent);
-    return Math.round((safeBase * pct) / 100);
-  }
-  return sanitizeNonNegativeInt(config.value);
-}
+export { allocateIntegerLargestRemainder, computeFeeAmount };
 
-/**
- * Allocates an integer targetTotal across buckets proportionally to exactShares
- * using the Largest Remainder Method (Hamilton method).
- * Guarantees sum(result) === targetTotal whenever exactShares.length > 0.
- */
-export function allocateIntegerLargestRemainder(
-  exactShares: number[],
-  targetTotal: number,
-  tieBreakerPriority?: number[],
-): number[] {
-  const count = exactShares.length;
-  if (count === 0) {
-    return [];
-  }
+function collectItemizedSubtotals(
+  bill: Bill,
+  participantIds: Set<string>,
+  exactItemSubtotals: Map<string, number>,
+  itemDetailsByParticipant: Map<string, ParticipantItemDetail[]>,
+) {
+  let assignedSubtotal = 0;
+  let unassignedSubtotal = 0;
+  const unassignedItemIds: string[] = [];
 
-  const safeTarget = sanitizeNonNegativeInt(targetTotal);
-  if (safeTarget === 0) {
-    return new Array<number>(count).fill(0);
-  }
+  for (const item of bill.items) {
+    const unitPrice = sanitizeNonNegativeInt(item.unitPrice);
+    const quantity = sanitizeQuantity(item.quantity);
+    const lineTotal = unitPrice * quantity;
+    const validAssignees = Array.from(
+      new Set(item.assignedTo.filter((id) => participantIds.has(id))),
+    );
 
-  const sanitized = exactShares.map((val) =>
-    Number.isFinite(val) && val > 0 ? val : 0,
-  );
-  const sumExact = sanitized.reduce((acc, v) => acc + v, 0);
-
-  // Normalize exact shares to match safeTarget precisely so remainders stay consistent
-  const normalized =
-    sumExact > 0
-      ? sanitized.map((v) => (v / sumExact) * safeTarget)
-      : sanitized.map(() => safeTarget / count);
-
-  const floors = normalized.map((v) => Math.floor(v));
-  let currentSum = floors.reduce((acc, v) => acc + v, 0);
-
-  const remainders = normalized.map((v, index) => ({
-    index,
-    remainder: v - floors[index],
-    priority: tieBreakerPriority ? tieBreakerPriority[index] : index,
-  }));
-
-  if (currentSum < safeTarget) {
-    const delta = safeTarget - currentSum;
-    const sorted = [...remainders].sort((a, b) => {
-      const diff = b.remainder - a.remainder;
-      if (Math.abs(diff) > 1e-11) {
-        return diff;
-      }
-      return a.priority - b.priority;
-    });
-    for (let i = 0; i < delta; i++) {
-      floors[sorted[i % count].index] += 1;
+    if (validAssignees.length === 0) {
+      unassignedItemIds.push(item.id);
+      unassignedSubtotal += lineTotal;
+      continue;
     }
-  } else if (currentSum > safeTarget) {
-    // Guard against extreme floating-point edge cases where floor sum exceeds target
-    const excess = currentSum - safeTarget;
-    const sorted = [...remainders].sort((a, b) => {
-      const diff = a.remainder - b.remainder;
-      if (Math.abs(diff) > 1e-11) {
-        return diff;
-      }
-      return b.priority - a.priority;
-    });
-    let remainingToTrim = excess;
-    for (let i = 0; i < sorted.length && remainingToTrim > 0; i++) {
-      const idx = sorted[i].index;
-      if (floors[idx] > 0) {
-        const deduct = Math.min(floors[idx], remainingToTrim);
-        floors[idx] -= deduct;
-        remainingToTrim -= deduct;
-      }
-    }
-    currentSum = floors.reduce((acc, v) => acc + v, 0);
-    if (currentSum !== safeTarget) {
-      floors[0] += safeTarget - currentSum;
+
+    assignedSubtotal += lineTotal;
+    const exactPerPerson = lineTotal / validAssignees.length;
+
+    for (const pid of validAssignees) {
+      exactItemSubtotals.set(
+        pid,
+        (exactItemSubtotals.get(pid) ?? 0) + exactPerPerson,
+      );
+      itemDetailsByParticipant.get(pid)?.push({
+        itemId: item.id,
+        itemName: item.name,
+        quantity,
+        lineTotal,
+        sharedCount: validAssignees.length,
+        exactShare: exactPerPerson,
+      });
     }
   }
 
-  return floors;
+  return { assignedSubtotal, unassignedSubtotal, unassignedItemIds };
 }
 
 /**
@@ -124,8 +75,7 @@ export function calculateBillSplit(bill: Bill): BillCalculation {
     });
   }
 
-  const payerExists = participantIds.has(bill.payerId);
-  if (participants.length > 0 && !payerExists) {
+  if (participants.length > 0 && !participantIds.has(bill.payerId)) {
     warnings.push({
       code: 'MISSING_PAYER',
       message: 'Pilih satu peserta sebagai Pembayar Utama (Payer).',
@@ -139,43 +89,24 @@ export function calculateBillSplit(bill: Bill): BillCalculation {
     exactItemSubtotals.set(p.id, 0);
   }
 
-  let assignedSubtotal = 0;
+  let assignedSubtotal: number;
   let unassignedSubtotal = 0;
-  const unassignedItemIds: string[] = [];
+  let unassignedItemIds: string[] = [];
+
+  const equalActiveIds = bill.equalParticipantIds.filter((id) =>
+    participantIds.has(id),
+  );
 
   if (bill.mode === 'itemized') {
-    for (const item of bill.items) {
-      const unitPrice = sanitizeNonNegativeInt(item.unitPrice);
-      const quantity = sanitizeQuantity(item.quantity);
-      const lineTotal = unitPrice * quantity;
-      const validAssignees = Array.from(
-        new Set(item.assignedTo.filter((id) => participantIds.has(id))),
-      );
-
-      if (validAssignees.length === 0) {
-        unassignedItemIds.push(item.id);
-        unassignedSubtotal += lineTotal;
-        continue;
-      }
-
-      assignedSubtotal += lineTotal;
-      const exactPerPerson = lineTotal / validAssignees.length;
-
-      for (const pid of validAssignees) {
-        exactItemSubtotals.set(
-          pid,
-          (exactItemSubtotals.get(pid) ?? 0) + exactPerPerson,
-        );
-        itemDetailsByParticipant.get(pid)?.push({
-          itemId: item.id,
-          itemName: item.name,
-          quantity,
-          lineTotal,
-          sharedCount: validAssignees.length,
-          exactShare: exactPerPerson,
-        });
-      }
-    }
+    const collected = collectItemizedSubtotals(
+      bill,
+      participantIds,
+      exactItemSubtotals,
+      itemDetailsByParticipant,
+    );
+    assignedSubtotal = collected.assignedSubtotal;
+    unassignedSubtotal = collected.unassignedSubtotal;
+    unassignedItemIds = collected.unassignedItemIds;
 
     if (unassignedItemIds.length > 0) {
       warnings.push({
@@ -185,30 +116,19 @@ export function calculateBillSplit(bill: Bill): BillCalculation {
     }
   } else {
     assignedSubtotal = sanitizeNonNegativeInt(bill.equalTotalAmount);
-    const activeIds =
-      bill.equalParticipantIds.length > 0
-        ? bill.equalParticipantIds.filter((id) => participantIds.has(id))
-        : participants.map((p) => p.id);
-
-    if (activeIds.length === 0 && participants.length > 0) {
+    if (equalActiveIds.length === 0 && participants.length > 0) {
       warnings.push({
         code: 'NO_EQUAL_PARTICIPANTS',
         message: 'Pilih minimal 1 peserta yang ikut menanggung tagihan bagi rata.',
       });
-    } else if (activeIds.length > 0) {
-      const exactEqualBase = assignedSubtotal / activeIds.length;
-      for (const pid of activeIds) {
+    } else if (equalActiveIds.length > 0) {
+      const exactEqualBase = assignedSubtotal / equalActiveIds.length;
+      for (const pid of equalActiveIds) {
         exactItemSubtotals.set(pid, exactEqualBase);
       }
     }
   }
 
-  const activeWeightSum = Array.from(exactItemSubtotals.values()).reduce(
-    (acc, val) => acc + val,
-    0,
-  );
-
-  // If itemized subtotal > 0 or equal mode has active participants, subtotal drives fees
   const subtotal = assignedSubtotal;
   const taxAmount = computeFeeAmount(subtotal, bill.tax);
   const serviceChargeAmount = computeFeeAmount(subtotal, bill.serviceCharge);
@@ -224,60 +144,46 @@ export function calculateBillSplit(bill: Bill): BillCalculation {
   if (isDiscountCapped) {
     warnings.push({
       code: 'DISCOUNT_CAPPED',
-      message: 'Diskon melebihi total tagihan kotor dan otomatis dibatasi maksimal sebesar tagihan.',
+      message:
+        'Diskon melebihi total tagihan kotor dan otomatis dibatasi maksimal sebesar tagihan.',
     });
   }
 
-  // Deterministic tie-breaker: non-payers first (0..n-1), payer last (n+)
-  const tieBreakerPriority = participants.map((p, idx) =>
-    p.id === bill.payerId ? participants.length + idx : idx,
+  const activeWeightSum = Array.from(exactItemSubtotals.values()).reduce(
+    (acc, val) => acc + val,
+    0,
   );
-
-  // Determine proportional weights for fees/discounts
-  const equalActiveSet = new Set(
-    bill.equalParticipantIds.length > 0
-      ? bill.equalParticipantIds.filter((id) => participantIds.has(id))
-      : participants.map((p) => p.id),
-  );
-
+  const equalActiveSet = new Set(equalActiveIds);
   const weights = participants.map((p) => {
-    if (activeWeightSum > 0) {
-      return exactItemSubtotals.get(p.id) ?? 0;
-    }
-    if (bill.mode === 'equal' && equalActiveSet.has(p.id)) {
-      return 1;
-    }
+    if (activeWeightSum > 0) return exactItemSubtotals.get(p.id) ?? 0;
+    if (bill.mode === 'equal' && equalActiveSet.has(p.id)) return 1;
     return 0;
   });
 
   const totalWeight = weights.reduce((acc, w) => acc + w, 0);
-
-  // If no one has weight yet (e.g. Rp 0 subtotal, or all items unassigned with extraFee > 0),
-  // distribute extra fees evenly across all participants only if grandTotal > 0 and participants exist.
+  const canFallbackEvenly =
+    bill.mode === 'itemized' && participants.length > 0 && grandTotal > 0;
   const effectiveWeights =
     totalWeight > 0
       ? weights
-      : participants.length > 0 && grandTotal > 0
+      : canFallbackEvenly
         ? participants.map(() => 1)
         : weights;
   const effectiveWeightSum = effectiveWeights.reduce((acc, w) => acc + w, 0);
+  const ratios = effectiveWeights.map((w) =>
+    effectiveWeightSum > 0 ? w / effectiveWeightSum : 0,
+  );
 
-  const exactSubtotals = effectiveWeights.map((w) =>
-    effectiveWeightSum > 0 ? (w / effectiveWeightSum) * subtotal : 0,
+  const tieBreakerPriority = participants.map((p, idx) =>
+    p.id === bill.payerId ? participants.length + idx : idx,
   );
-  const exactTaxes = effectiveWeights.map((w) =>
-    effectiveWeightSum > 0 ? (w / effectiveWeightSum) * taxAmount : 0,
-  );
-  const exactServices = effectiveWeights.map((w) =>
-    effectiveWeightSum > 0 ? (w / effectiveWeightSum) * serviceChargeAmount : 0,
-  );
-  const exactExtras = effectiveWeights.map((w) =>
-    effectiveWeightSum > 0 ? (w / effectiveWeightSum) * extraFeeAmount : 0,
-  );
-  const exactDiscounts = effectiveWeights.map((w) =>
-    effectiveWeightSum > 0 ? (w / effectiveWeightSum) * discountAmount : 0,
-  );
-  const exactFinals = effectiveWeights.map((_, idx) =>
+
+  const exactSubtotals = ratios.map((r) => r * subtotal);
+  const exactTaxes = ratios.map((r) => r * taxAmount);
+  const exactServices = ratios.map((r) => r * serviceChargeAmount);
+  const exactExtras = ratios.map((r) => r * extraFeeAmount);
+  const exactDiscounts = ratios.map((r) => r * discountAmount);
+  const exactFinals = ratios.map((_, idx) =>
     Math.max(
       0,
       exactSubtotals[idx] +
@@ -288,31 +194,11 @@ export function calculateBillSplit(bill: Bill): BillCalculation {
     ),
   );
 
-  const allocatedSubtotals = allocateIntegerLargestRemainder(
-    exactSubtotals,
-    subtotal,
-    tieBreakerPriority,
-  );
-  const allocatedTaxes = allocateIntegerLargestRemainder(
-    exactTaxes,
-    taxAmount,
-    tieBreakerPriority,
-  );
-  const allocatedServices = allocateIntegerLargestRemainder(
-    exactServices,
-    serviceChargeAmount,
-    tieBreakerPriority,
-  );
-  const allocatedExtras = allocateIntegerLargestRemainder(
-    exactExtras,
-    extraFeeAmount,
-    tieBreakerPriority,
-  );
-  const allocatedDiscounts = allocateIntegerLargestRemainder(
-    exactDiscounts,
-    discountAmount,
-    tieBreakerPriority,
-  );
+  const allocatedSubtotals = allocateIntegerLargestRemainder(exactSubtotals, subtotal, tieBreakerPriority);
+  const allocatedTaxes = allocateIntegerLargestRemainder(exactTaxes, taxAmount, tieBreakerPriority);
+  const allocatedServices = allocateIntegerLargestRemainder(exactServices, serviceChargeAmount, tieBreakerPriority);
+  const allocatedExtras = allocateIntegerLargestRemainder(exactExtras, extraFeeAmount, tieBreakerPriority);
+  const allocatedDiscounts = allocateIntegerLargestRemainder(exactDiscounts, discountAmount, tieBreakerPriority);
   const allocatedFinals = allocateIntegerLargestRemainder(
     exactFinals,
     effectiveWeightSum > 0 ? grandTotal : 0,
