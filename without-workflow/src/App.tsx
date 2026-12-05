@@ -5,6 +5,7 @@ import { createEmptyBill, createSampleBill } from './data/sampleBill.ts';
 import { useBillStorage } from './hooks/useBillStorage.ts';
 import { BillHeaderForm } from './components/bill/BillHeaderForm.tsx';
 import { ModeSwitcher } from './components/bill/ModeSwitcher.tsx';
+import { FeesPanel } from './components/fees/FeesPanel.tsx';
 import { EqualSplitPanel } from './components/items/EqualSplitPanel.tsx';
 import { ItemsPanel } from './components/items/ItemsPanel.tsx';
 import { ParticipantsPanel } from './components/participants/ParticipantsPanel.tsx';
@@ -101,6 +102,12 @@ export function App() {
                 onUpdate={updateActiveBill}
               />
             )}
+            <FeesPanel
+              bill={activeBill}
+              calculation={calculation}
+              readOnly={false}
+              onUpdate={updateActiveBill}
+            />
           </div>
 
           <aside className="lg:sticky lg:top-20 lg:col-span-5">
